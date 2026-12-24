@@ -1,7 +1,7 @@
 //! `cimo` — a **C / C++-like** demo frontend for the easy-lang framework.
 //!
 //! A *mock* frontend modelling C/C++ syntax shape + a core behavioural subset, **not** a full
-//! implementation. It parses into the shared `demos_core::Ast` and lets `demos_core::emit_program`
+//! implementation. It parses into the shared `easy_frontend_core::Ast` and lets `easy_frontend_core::emit_program`
 //! lower to the canonical `easy-lang-ir`. C++ **templates** are done by compile-time instantiation
 //! (frontend monomorphization — exactly what C++ itself does; no new IR, no runtime cost).
 //!
@@ -9,7 +9,7 @@
 //!   - C core: `int main() { ... }`, `int x = e;`, assignment, `if/else`, `while`, arithmetic,
 //!     comparison, `print(x)`, `return`.
 //!   - C++: `struct`/`class` with fields + methods; `template<typename T> T f(T a) {...}` and
-//!     explicit instantiation calls `f<i64>(...)` (mangled + emitted by demos-core).
+//!     explicit instantiation calls `f<i64>(...)` (mangled + emitted by easy-lang-frontend-core).
 //!   - C++ compile-time template metaprogramming (cimo-local pre-pass, no shared-IR change):
 //!     value template parameters (`template<int N>` / `template<bool B>`), recursive class and
 //!     function template instantiation with `static const` members, `if constexpr`, `sizeof`,
@@ -49,7 +49,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::collections::BTreeMap;
 use alloc::boxed::Box;
-use demos_core::{Ast, Expr, Func, MemoryModel, Stmt, StructDecl};
+use easy_frontend_core::{Ast, Expr, Func, MemoryModel, Stmt, StructDecl};
 use easy_lang_ir::{BinOp, Ty};
 use easy_lang_sdk::{easy_lang_plugin, Plugin};
 
@@ -65,7 +65,7 @@ impl Plugin for Cimo {
     fn lower_program(&self, src: &str) -> Option<Vec<u8>> {
         let ast = match parse_ok(src) { Ok(a) => a, Err(_) => return None };
         // C++ code with classes uses ARC objects; pure C uses manual/stack values.
-        demos_core::emit_program(&ast).ok().and_then(|p| p.encode().ok())
+        easy_frontend_core::emit_program(&ast).ok().and_then(|p| p.encode().ok())
     }
 }
 easy_lang_plugin!(Cimo);
@@ -532,7 +532,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 let (base, pattern) = p.take_struct_pattern(&sd);
                 // Every class template is recorded in the compile-time table (so traits like
                 // `is_same<T,int>` resolve in constant/SFINAE contexts); type-only ones also keep
-                // the legacy demos-core monomorphization path (unless they are specializations of
+                // the legacy easy-lang-frontend-core monomorphization path (unless they are specializations of
                 // a value-parameter template such as `enable_if<true, T>`).
                 {
                     let consts = core::mem::take(&mut p.cur_consts);
@@ -545,7 +545,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                     }
                 }
                 if !is_meta && params.iter().all(|t| t.kind == TPKind::Type) && !p.class_params.contains_key(&base) {
-                    // Type-only class templates stay on the demos-core path.
+                    // Type-only class templates stay on the easy-lang-frontend-core path.
                     let mut sd2 = sd;
                     if sd2.tparams.is_empty() { sd2.tparams = params.iter().map(|t| t.name.clone()).collect(); }
                     ast.structs.push(sd2);
@@ -574,7 +574,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 let f = p.parse_template_func_with(params, is_spec, meta_base_arg)?;
                 if is_meta_eff && !is_spec {
                     p.known_templates.push(f.name.clone());
-                    // meta functions are not emitted from demos-core; calls are instantiated.
+                    // meta functions are not emitted from easy-lang-frontend-core; calls are instantiated.
                 } else if is_spec {
                     if !is_meta_eff {
                         p.concrete_funcs.insert(f.name.clone());
@@ -995,7 +995,7 @@ fn apply_operator_overloads(ast: &mut Ast) {
 
 /// Instantiate a type-only operator function template (`template<typename T> T operator+(T a, T b)`)
 /// for the concrete operand type `t`: substitute the template type parameter in `__new_T` /
-/// `__heap_new_T` construction nodes so demos-core's monomorphization emits concrete code.
+/// `__heap_new_T` construction nodes so easy-lang-frontend-core's monomorphization emits concrete code.
 fn instantiate_op_template(tmpl: &Func, t: &str, mangled: &str) -> Func {
     let mut f = tmpl.clone();
     f.name = String::from(mangled);
@@ -1797,7 +1797,7 @@ fn lower_expr(e: Expr, ptrs: &alloc::collections::BTreeSet<String>, boxed: &allo
         Expr::Not(a) => Expr::Not(Box::new(lower_expr(*a, ptrs, boxed))),
         Expr::Call(n, a) => {
             if n == "__addr_of" || n == "__ptr_from" || n == "__ref_bind" {
-                // Keep the address-of marker: template deduction in demos-core inspects it to
+                // Keep the address-of marker: template deduction in easy-lang-frontend-core inspects it to
                 // infer `T*`; its operand is the boxed local itself (no `[0]` read).
                 let tgt = a.last().map(|x| lower_addr_of(x, boxed)).unwrap_or(Expr::Int(0));
                 return Expr::Call(String::from("__addr_of"), alloc::vec![tgt]);
@@ -2926,7 +2926,7 @@ struct P {
     concepts: alloc::collections::BTreeMap<String, ConceptDef>,
     /// requires-clause tokens captured between `template<...>` and the declaration.
     pending_requires: Vec<Tk>,
-    /// Names of type-only function templates handled by demos-core monomorphization (used as
+    /// Names of type-only function templates handled by easy-lang-frontend-core monomorphization (used as
     /// the unconstrained overload fallback next to constrained meta templates).
     type_only_templates: alloc::collections::BTreeSet<String>,
     /// File-scope type aliases (`using Ptr = T*;` / `typedef int myint;`).
@@ -3738,7 +3738,7 @@ impl P {
     /// Parse a function template body after `template <...>` with pre-parsed parameters.
     /// `is_spec` is true for `template<>` (explicit/full specialization).
     /// `is_meta` indicates the declaration has value template parameters (handled by the
-    /// compile-time template engine instead of demos-core type monomorphization).
+    /// compile-time template engine instead of easy-lang-frontend-core type monomorphization).
     fn parse_template_func_with(&mut self, params: Vec<TParam>, is_spec: bool, meta_base: bool) -> Result<Func, String> {
         let is_meta = meta_base && !is_spec;
         while self.at_kw("constexpr") || self.at_kw("inline") { self.i += 1; }
@@ -3834,7 +3834,7 @@ impl P {
         if !spec_args.is_empty() && !is_spec {
             // Partial specialization: pattern = spec_args with template-parameter placeholders as
             // markers, concrete type arguments as literals. It is stored under the mangled
-            // partial name `name__partial__<sig>`; demos-core picks the most specialized match.
+            // partial name `name__partial__<sig>`; easy-lang-frontend-core picks the most specialized match.
             let mut pattern: Vec<String> = Vec::new();
             for a in &spec_args {
                 let stem = a.trim_end_matches('*');
@@ -3940,7 +3940,7 @@ impl P {
             is_specialization = !is_generic;
             for a in &raw_args { tparams.push(a.clone()); }
             if is_specialization {
-                // Existing type-only specialization naming for demos-core (Box<int> / Box<*ptr>).
+                // Existing type-only specialization naming for easy-lang-frontend-core (Box<int> / Box<*ptr>).
                 let pats: Vec<String> = tparams.iter().map(|t| {
                     if t.ends_with('*') {
                         let stem = t.trim_end_matches('*');
@@ -4843,7 +4843,7 @@ impl P {
                 let post = if self.at_op(")") { None } else { Some(self.parse_simple_nosemi()?) };
                 self.eat_op(")")?;
                 let mut body = self.parse_block_as_stmts()?;
-                if let Some(p) = post { demos_core::inject_post_into_continue(&mut body, &p); body.push(p); }
+                if let Some(p) = post { easy_frontend_core::inject_post_into_continue(&mut body, &p); body.push(p); }
                 return Ok(Stmt::Block(alloc::vec![init, Stmt::While(cond, body)]));
             }
             // `for (T x : coll) body` — range-based for (C++11).
@@ -5670,7 +5670,7 @@ impl P {
     // Handles value template parameters, recursive class/function template instantiation,
     // `static const` class members, `if constexpr`, `sizeof`, `static_assert`, constexpr
     // functions and SFINAE (`enable_if<...>::type` in return types). Instances are lowered to
-    // ordinary functions/structs in the shared target-agnostic AST before demos-core emit.
+    // ordinary functions/structs in the shared target-agnostic AST before easy-lang-frontend-core emit.
 
     fn sanitize_ident(s: &str) -> String {
         let mut out = String::new();
@@ -8449,7 +8449,7 @@ impl P {
                         return Some(Expr::Call(m, o));
                     }
                     // An unconstrained type-only overload with the same name (monomorphized by
-                    // demos-core) is the fallback when no constrained template matches.
+                    // easy-lang-frontend-core) is the fallback when no constrained template matches.
                     if self.type_only_templates.contains(&n) {
                         return Some(Expr::Call(n, o));
                     }
@@ -8647,7 +8647,7 @@ mod tests {
 
     fn ok(src: &str) -> usize {
         let ast = parse_ok(src).expect("parse");
-        let p = demos_core::emit_program(&ast).expect("emit");
+        let p = easy_frontend_core::emit_program(&ast).expect("emit");
         let bytes = p.encode().expect("encode");
         easy_lang_ir::Program::decode(&bytes).expect("decode").funcs.len()
     }

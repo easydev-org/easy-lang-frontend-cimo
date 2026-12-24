@@ -6,7 +6,7 @@ version = 4
 name = "cimo"
 version = "0.1.0"
 dependencies = [
- "demos-core",
+ "easy-lang-frontend-core",
  "easy-lang-ir",
  "easy-lang-sdk",
 ]
@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "demos-core"
+name = "easy-lang-frontend-core"
 version = "0.1.0"
 dependencies = [
  "easy-lang-ir",
