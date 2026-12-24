@@ -3120,6 +3120,33 @@ impl P {
         let prev_pk = core::mem::take(&mut self.cur_ptr_kinds);
         let prev_po = core::mem::take(&mut self.cur_ptr_order);
         let params = self.parse_params()?;
+        // C++11 trailing return type: `auto f(args) -> R { ... }` (skip the `auto` placeholder).
+        let mut ret = ret;
+        if self.at_op("->") {
+            self.i += 1;
+            let start = self.i;
+            let mut d = 0i32;
+            while !matches!(self.peek(), Tk::Eof) {
+                if self.at_op("(") || self.at_op("<") || self.at_op("[") { d += 1; }
+                else if self.at_op(")") || self.at_op(">") || self.at_op("]") { if d == 0 { break; } d -= 1; }
+                else if (self.at_op("{") || self.at_op(";")) && d == 0 { break; }
+                self.i += 1;
+            }
+            let rtoks = self.t[start..self.i].to_vec();
+            // Evaluate `decltype(expr)` against the function's parameter/local type environment.
+            let mut env = MetaEnv::new();
+            for (n, t) in &params {
+                let _ = t;
+                env.types.insert(n.clone(), String::from("int"));
+            }
+            // record parameter types from the declaration text where possible
+            let rtxt = tokens_text(&rtoks);
+            ret = if rtxt.trim().starts_with("decltype") {
+                self.resolve_meta_type_tokens(&rtoks, &env, 0).map(|t| ty_from_meta_type(&t)).unwrap_or(Ty::I64)
+            } else {
+                ty_from_meta_type(&rtxt)
+            };
+        }
         if !self.cur_ptr_kinds.is_empty() { self.func_ptr_kinds.insert(name.clone(), self.cur_ptr_kinds.clone()); }
         if self.cur_ptr_order.iter().any(|k| *k > 0) { self.func_ptr_order.insert(name.clone(), self.cur_ptr_order.clone()); }
         self.cur_ptr_kinds = prev_pk;
@@ -3501,6 +3528,9 @@ impl P {
                 Tk::Op("(") | Tk::Op("[") => depth += 1,
                 Tk::Op(")") | Tk::Op("]") => depth -= 1,
                 Tk::Id(w) if matches!(w.as_str(), "enable_if" | "sizeof" | "decltype" | "integral_constant" | "true_type" | "false_type" | "conditional" | "is_same" | "requires") => return true,
+                // A trailing return type (`auto f(T x) -> R`) needs per-instantiation type
+                // resolution, i.e. the meta instantiator.
+                Tk::Op("->") if depth == 0 => return true,
                 Tk::Op("::") => return true,
                 _ => {}
             }
@@ -3701,19 +3731,24 @@ impl P {
             Some(k) => Self::split_commas(&t[k + 1..lp - 1]),
             None => Vec::new(),
         };
-        // return type tokens: from `from` up to the operator keyword / function name,
-        // stripping keywords and trailing `&`.
+        // return type tokens: normally from `from` up to the operator keyword / function name.
+        // A trailing return type `auto f(...) -> R` replaces the leading `auto` placeholder with
+        // the tokens after `->` (between the parameter list `)` and the body).
         let mut ret_toks: Vec<Tk> = Vec::new();
         let mut ret_ptr = false;
-        let mut k = from;
-        while k < name_start {
-            match &t[k] {
+        let trailing: Option<Vec<Tk>> = if rp + 1 < hend && matches!(t.get(rp + 1), Some(Tk::Op("->"))) {
+            Some(t[rp + 2..hend].to_vec())
+        } else { None };
+        let ret_src: Vec<Tk> = match trailing {
+            Some(x) => x,
+            None => t[from..name_start].to_vec(),
+        };
+        for tk in &ret_src {
+            match tk {
                 Tk::Id(w) if matches!(w.as_str(), "typename" | "const" | "constexpr" | "inline" | "static" | "class") => {}
                 Tk::Op("&") => { ret_ptr = true; }
-                Tk::Op("::") => { ret_toks.push(Tk::Op("::")); }
                 other => ret_toks.push(other.clone()),
             }
-            k += 1;
         }
         // trim leading "typename" etc already skipped; also handle `typename X<...>::type` (tokens kept).
         // params
@@ -3747,10 +3782,16 @@ impl P {
                 packs.push(is_pack);
             }
         }
-        // Trailing requires-clause after the parameter list: `f(T x) requires C<T> { ... }`.
+        // Trailing requires-clause after the parameter list (and optional trailing return type):
+        // `f(T x) requires C<T> { ... }`.
         let mut trailing_requires: Vec<Tk> = Vec::new();
-        if rp + 1 < hend && matches!(t.get(rp + 1), Some(Tk::Id(w)) if w == "requires") {
-            trailing_requires = t[rp + 1..hend].to_vec();
+        let mut rq = rp + 1;
+        if rq < hend && matches!(t.get(rq), Some(Tk::Op("->"))) {
+            rq += 1;
+            while rq < hend && !matches!(t.get(rq), Some(Tk::Id(w)) if w == "requires") { rq += 1; }
+        }
+        if rq < hend && matches!(t.get(rq), Some(Tk::Id(w)) if w == "requires") {
+            trailing_requires = t[rq..hend].to_vec();
         }
         self.i = hend;
         Ok((MetaHeader { ret: ret_toks, ret_ptr, params, param_packs: packs, requires: trailing_requires }, fname, spec_args))
@@ -5863,6 +5904,19 @@ impl P {
             t.pop();
         }
         if t.is_empty() { return None; }
+        // `decltype(expr)` in a return/parameter type: resolve the expression's static type.
+        if matches!(t.first(), Some(Tk::Id(w)) if w == "decltype") && matches!(t.get(1), Some(Tk::Op("("))) && matches!(t.last(), Some(Tk::Op(")"))) {
+            let inner = &t[2..t.len() - 1];
+            let mut ep = EP { t: inner.to_vec(), i: 0 };
+            if let Ok(e) = ep.expr() {
+                if matches!(ep.peek(), Tk::Eof) {
+                    if let Some(ty) = self.deduce_expr_type(&e, env) {
+                        return Some(if is_ptr { alloc::format!("{}*", ty) } else { ty });
+                    }
+                }
+            }
+            return None;
+        }
         // `X<...>::member` pattern: find the top-level `::` (outside `<...>` / `(...)`).
         let mut ang = 0i32; let mut par = 0i32;
         let mut top_cc: Option<usize> = None;
@@ -7804,8 +7858,16 @@ impl P {
         }
         // targs needed for mangling in deduced mode: reconstruct from the winning env
         for mut cand in cands {
+            // Bind each parameter name to its resolved type in a copy of the environment so a
+            // trailing `decltype(x + x)` return type can refer to parameters.
+            let mut renv = cand.env.clone();
+            for (ptoks, pname) in &cand.header.params {
+                if let Some(pt) = self.resolve_meta_type_tokens(ptoks, &cand.env, depth + 1) {
+                    renv.types.insert(pname.clone(), pt);
+                }
+            }
             // resolve return type (SFINAE check)
-            let ret = match self.resolve_meta_type_tokens(&cand.header.ret, &cand.env, depth + 1) {
+            let ret = match self.resolve_meta_type_tokens(&cand.header.ret, &renv, depth + 1) {
                 Some(r) => r,
                 None => continue,
             };
@@ -7917,6 +7979,16 @@ impl P {
             Expr::Float(_) => Some(String::from("double")),
             Expr::Str(_) => Some(String::from("string")),
             Expr::Bool(_) => Some(String::from("bool")),
+            Expr::Neg(a) | Expr::Not(a) => self.deduce_expr_type(a, env),
+            Expr::Bin(_, a, b) => {
+                let ta = self.deduce_expr_type(a, env)?;
+                let tb = self.deduce_expr_type(b, env)?;
+                // usual arithmetic conversions: double/float wins, else int; string `+` stays string.
+                if ta == "double" || tb == "double" { Some(String::from("double")) }
+                else if ta == "float" || tb == "float" { Some(String::from("float")) }
+                else if ta == "string" || tb == "string" { Some(String::from("string")) }
+                else { Some(String::from("int")) }
+            }
             Expr::Var(v) => env.types.get(v).cloned().or_else(|| self.local_var_types.get(v).cloned()),
             // Boxed-local read `x[0]` (address-taken scalar): its value has the scalar's type.
             Expr::Index(a, i) if matches!(&**i, Expr::Int(0)) => {
