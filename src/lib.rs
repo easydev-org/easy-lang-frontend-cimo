@@ -23,7 +23,9 @@
 //!     template metaprogramming: boolean/dependent partial specializations (`conditional`,
 //!     `remove_const<const T>`, `is_ptr<T*>`), `const`-qualified partial specialization
 //!     (`template<typename T> struct X<const T>`; `A<const int>` is a distinct argument from
-//!     `A<int>` in `static_assert`/`constexpr` contexts), `integral_constant<T, V>` with `typedef` aliases,
+//!     `A<int>` in `static_assert`/`constexpr` contexts), `integral_constant<T, V>` with `typedef`
+//!     aliases, C++11 trailing return types (`auto f(T) -> T`, `auto f(T) -> decltype(x + x)`)
+//!     resolved per template instantiation,
 //!     alias templates (`template<typename T> using Ptr = T*;`), `decltype`, `typename X::type`
 //!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`); C++20 module
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
