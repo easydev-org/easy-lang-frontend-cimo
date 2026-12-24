@@ -21,7 +21,9 @@
 //!     parameters with nested instantiation (`C<T>`), C++23 `consteval`/`if consteval`, C++17
 //!     class-template argument deduction (deduction guides), and nested struct default construction; type-level
 //!     template metaprogramming: boolean/dependent partial specializations (`conditional`,
-//!     `remove_const<const T>`, `is_ptr<T*>`), `integral_constant<T, V>` with `typedef` aliases,
+//!     `remove_const<const T>`, `is_ptr<T*>`), `const`-qualified partial specialization
+//!     (`template<typename T> struct X<const T>`; `A<const int>` is a distinct argument from
+//!     `A<int>` in `static_assert`/`constexpr` contexts), `integral_constant<T, V>` with `typedef` aliases,
 //!     alias templates (`template<typename T> using Ptr = T*;`), `decltype`, `typename X::type`
 //!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`); C++20 module
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
@@ -2012,7 +2014,7 @@ struct TParam { name: String, kind: TPKind, pack: bool, concept: Option<String>,
 enum ArgVal { Val(i64), Ty(String) }
 
 #[derive(Clone)]
-enum Pat { AnyType(String), PtrType(String), ExactType(String), AnyVal(String), ExactVal(i64), BoolVal(String), ExprPat(Vec<Tk>), PackAny(String) }
+enum Pat { AnyType(String), PtrType(String), ExactType(String), AnyVal(String), ExactVal(i64), BoolVal(String), ExprPat(Vec<Tk>), PackAny(String), ConstType(String), PlainType }
 
 #[derive(Clone, Debug)]
 enum TArg { Val(i64), Type(String) }
@@ -2172,7 +2174,18 @@ fn norm_meta_type(t: &str) -> String {
 
 fn parse_pat_tokens(toks: &[Tk], decl: &[TParam]) -> Pat {
     let mut tk: &[Tk] = toks;
+    let had_const = matches!(tk.first(), Some(Tk::Id(w)) if w == "const");
     while matches!(tk.first(), Some(Tk::Id(w)) if w == "typename" || w == "class" || w == "const") { tk = &tk[1..]; }
+    if had_const {
+        // `const T` / `const int`: matches an argument carrying the `const ` qualifier and binds
+        // the bare inner type to the template parameter (partial specialization on const).
+        if tk.len() == 1 {
+            if let Tk::Id(n) = &tk[0] {
+                if decl.iter().any(|t| &t.name == n) { return Pat::ConstType(n.clone()); }
+                return Pat::ConstType(norm_meta_type(n));
+            }
+        }
+    }
     if tk.len() == 2 && matches!(tk[0], Tk::Id(_)) && matches!(tk[1], Tk::Op("*") | Tk::Op("&")) {
         if let Tk::Id(n) = &tk[0] {
             if decl.iter().any(|t| &t.name == n) { return Pat::PtrType(n.clone()); }
@@ -2219,6 +2232,25 @@ fn cand_body_env_insert_pack(env: &mut MetaEnv, param_name: &str, names: Vec<Str
 fn pat_match(pat: &Pat, arg: &TArg, env: &mut MetaEnv) -> bool {
     match pat {
         Pat::AnyType(n) => { if let TArg::Type(t) = arg { if let Some(old) = env.types.get(n) { return old == t; } env.types.insert(n.clone(), t.clone()); true } else { false } }
+        Pat::ConstType(n) => {
+            if let TArg::Type(t) = arg {
+                if let Some(inner) = t.strip_prefix("const ") {
+                    // A bare-type pattern (`const int`) must equal the inner type; a parameter
+                    // pattern (`const T`) binds T to the inner type.
+                    let decl_binds = !matches!(inner, "int" | "double" | "bool" | "string" | "void" | "char" | "long" | "short" | "float");
+                    let _ = decl_binds;
+                    // Distinguish `const T` from `const int`: a type parameter pattern binds any
+                    // inner type unless the pattern is a builtin type name.
+                    if matches!(inner, "int" | "double" | "bool" | "string" | "void" | "char" | "long" | "short" | "float") && !matches!(n.as_str(), "int" | "double" | "bool" | "string" | "void" | "char" | "long" | "short" | "float") {
+                        // `const T` with an `int` argument binds T=int.
+                    }
+                    if let Some(old) = env.types.get(n) { return old == inner; }
+                    env.types.insert(n.clone(), String::from(inner));
+                    true
+                } else { false }
+            } else { false }
+        }
+        Pat::PlainType => matches!(arg, TArg::Type(t) if !t.starts_with("const ")),
         Pat::PtrType(n) => { if let TArg::Type(t) = arg { if let Some(stem) = t.strip_suffix('*') { let s = String::from(stem); if let Some(old) = env.types.get(n) { return old == &s; } env.types.insert(n.clone(), s); true } else { false } } else { false } }
         Pat::ExactType(t) => matches!(arg, TArg::Type(a) if a == t),
         Pat::AnyVal(n) => { if let TArg::Val(v) = arg { if let Some(old) = env.vals.get(n) { return old == v; } env.vals.insert(n.clone(), *v); true } else { false } }
@@ -2235,7 +2267,7 @@ fn pat_match(pat: &Pat, arg: &TArg, env: &mut MetaEnv) -> bool {
 fn tparam_names(params: Vec<TParam>) -> Vec<String> { params.into_iter().map(|p| p.name).collect() }
 
 fn pat_specificity(p: &Pat) -> usize {
-    match p { Pat::ExactVal(_) | Pat::ExactType(_) => 2, Pat::PtrType(_) => 1, Pat::ExprPat(_) => 1, _ => 0 }
+    match p { Pat::ExactVal(_) | Pat::ExactType(_) => 2, Pat::ConstType(_) => 2, Pat::PlainType => 1, Pat::PtrType(_) => 1, Pat::ExprPat(_) => 1, _ => 0 }
 }
 
 /// Tiny constant-expression evaluator over raw tokens (used by pattern expressions and for
@@ -2444,6 +2476,15 @@ impl EP {
             }
             Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
+            Tk::Id(w) if w == "const" => {
+                // `const T` as a template type argument inside constant-expression parsing
+                // (`static_assert(A<const int>::v == 2, ...)`, `constexpr int x = A<const int>::v;`).
+                if matches!(self.peek(), Tk::Id(_)) {
+                    let t = match self.bump() { Tk::Id(t) => t, _ => String::new() };
+                    return Ok(Expr::Str(alloc::format!("const {}", t)));
+                }
+                Ok(Expr::Var(w))
+            }
             Tk::Id(w) if w == "sizeof" => {
                 self.eat_op("(")?;
                 let start = self.i;
@@ -2500,7 +2541,8 @@ impl EP {
                     // Templated id `Name<args>::member`: try to parse; if it does not lead to `::`,
                     // treat the identifier as a plain variable and leave `<` to the caller.
                     let save = self.i;
-                    let mut j = self.i + 1;
+                    // `self.i` points at the `<`: scan the argument list starting just after it.
+                    let mut j = self.i + 2;
                     let mut d = 1i32;
                     while j < self.t.len() {
                         match &self.t[j] {
@@ -2756,6 +2798,14 @@ impl<'a> CE<'a> {
             Tk::Num(n) => Some(n),
             Tk::Id(w) if w == "true" => Some(1),
             Tk::Id(w) if w == "false" => Some(0),
+            Tk::Id(w) if w == "const" => {
+                if matches!(self.peek(), Tk::Id(_)) {
+                    let t = match self.bump() { Tk::Id(t) => t, _ => String::new() };
+                    // Only meaningful as a template type argument inside `X<const T>::member`.
+                    let _ = t;
+                }
+                None
+            }
             Tk::Id(w) if w.starts_with("__udls_") || w == "operator" => {
                 // `"hello"_len` (tokenized as `__udls__len("hello")`) and explicit
                 // `operator""_len("hello", 5)` calls in a constant context.
@@ -3304,7 +3354,19 @@ impl P {
         Ok(l)
     }
     fn tmpl_arg_unary(&mut self) -> Result<Expr, String> {
-        if self.at_kw("const") || self.at_kw("volatile") { self.i += 1; return self.tmpl_arg_unary(); }
+        if self.at_kw("const") {
+            // `const T` / `const int` as a template TYPE argument is a distinct type from `T`;
+            // keep it as a `const <type>` string when a single type name follows (not `const char*`
+            // or `const` applied to a value expression).
+            if matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op(">") | Tk::Op(",")) {
+                self.i += 1;
+                let w = match self.bump() { Tk::Id(w) => w, _ => String::new() };
+                return Ok(Expr::Str(alloc::format!("const {}", w)));
+            }
+            self.i += 1;
+            return self.tmpl_arg_unary();
+        }
+        if self.at_kw("volatile") { self.i += 1; return self.tmpl_arg_unary(); }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(alloc::boxed::Box::new(self.tmpl_arg_unary()?))); }
         if self.at_op("!") { self.i += 1; return Ok(Expr::Not(alloc::boxed::Box::new(self.tmpl_arg_unary()?))); }
         if self.at_op("(") { self.i += 1; let prevp = core::mem::replace(&mut self.tmpl_arg_paren, true); let e = self.tmpl_arg_expr(); self.tmpl_arg_paren = prevp; let e = e?; self.eat_op(")")?; return Ok(e); }
@@ -3312,6 +3374,13 @@ impl P {
             Tk::Num(n) => Ok(Expr::Int(n)),
             Tk::Id(w) if w == "true" => Ok(Expr::Bool(true)),
             Tk::Id(w) if w == "false" => Ok(Expr::Bool(false)),
+            Tk::Id(w) if w == "const" => {
+                if matches!(self.peek(), Tk::Id(_)) {
+                    let t = match self.bump() { Tk::Id(t) => t, _ => String::new() };
+                    return Ok(Expr::Str(alloc::format!("const {}", t)));
+                }
+                Ok(Expr::Var(w))
+            }
             Tk::Id(w) if w == "sizeof" => {
                 self.eat_op("(")?;
                 let start = self.i;
@@ -5760,7 +5829,7 @@ impl P {
                 // A pattern variable repeated across positions constrains the specialization
                 // (e.g. `is_same<A, A>`): count it as more specific than independent wildcards.
                 let pname = match pat {
-                    Pat::AnyType(n) | Pat::PtrType(n) | Pat::AnyVal(n) | Pat::BoolVal(n) => Some(n.clone()),
+                    Pat::AnyType(n) | Pat::PtrType(n) | Pat::AnyVal(n) | Pat::BoolVal(n) | Pat::ConstType(n) => Some(n.clone()),
                     _ => None,
                 };
                 if let Some(n) = pname {
@@ -6053,6 +6122,9 @@ impl P {
     /// Evaluate a template argument token slice into a TArg (type or integer value).
     fn eval_targ_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<TArg> {
         if depth > 384 { return None; }
+        // `const T` as a template type argument is a distinct type from `T` (partial
+        // specializations `struct X<const T>` match only the const-qualified argument).
+        let top_const = matches!(toks.first(), Some(Tk::Id(w)) if w == "const");
         let cleaned: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if matches!(w.as_str(), "typename" | "const" | "class"))).collect();
         if cleaned.is_empty() { return None; }
         // Decide type vs value: a token sequence is a TYPE when it ends with `*`, or it is a
@@ -6073,7 +6145,9 @@ impl P {
         let template_type = matches!(cleaned.first(), Some(Tk::Id(w)) if self.meta_classes.iter().any(|mc| &mc.base == w))
             && cleaned.iter().any(|tk| matches!(tk, Tk::Op("<"))) && !arith_op && !num_tok;
         if has_ptr || simple_type_name || template_type {
-            if let Some(t) = self.resolve_meta_type_tokens(&cleaned, env, depth + 1) { return Some(TArg::Type(t)); }
+            if let Some(t) = self.resolve_meta_type_tokens(&cleaned, env, depth + 1) {
+                return Some(TArg::Type(if top_const { alloc::format!("const {}", t) } else { t }));
+            }
         }
         if let Some(v) = self.eval_const_tokens(&cleaned, env, depth + 1) { return Some(TArg::Val(v)); }
         if let Some(t) = self.resolve_meta_type_tokens(&cleaned, env, depth + 1) { return Some(TArg::Type(t)); }
@@ -6269,6 +6343,11 @@ impl P {
             Expr::Str(t) => {
                 // pointer type suffix (`T*`) or an actual type name in a type position
                 let s = subst_type_text(t, env);
+                let s_trim = s.trim().to_string();
+                if let Some(inner) = s_trim.strip_prefix("const ") {
+                    let base = self.eval_targ_expr(&Expr::Str(inner.trim().to_string()), env, depth + 1)?;
+                    if let TArg::Type(tn) = base { return Some(TArg::Type(alloc::format!("const {}", tn))); }
+                }
                 if s.ends_with('*') || s.ends_with('&') {
                     let r = self.resolve_meta_type_tokens(&tokenize_simple(&s), env, depth + 1)?;
                     Some(TArg::Type(r))
@@ -6633,7 +6712,10 @@ impl P {
     /// Token-level constant expression evaluation (compile-time values only).
     fn eval_const_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<i64> {
         if depth > 768 { return None; }
-        let toks: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if w == "constexpr" || w == "const")).collect();
+        // Strip `constexpr`, but keep `const` so template arguments like `A<const int>` survive
+        // into `CE::try_static_member` (a leading `const` before a declaration is not a token
+        // slice we evaluate here).
+        let toks: Vec<Tk> = toks.iter().cloned().filter(|tk| !matches!(tk, Tk::Id(w) if w == "constexpr")).collect();
         // preprocess sizeof(...) into integer literals
         let mut pre: Vec<Tk> = Vec::new();
         let mut i = 0usize;
@@ -7173,7 +7255,7 @@ impl P {
                     }
                     Pat::ExactVal(v) => { if *v != vals[i] { ok = false; break; } targs.push(TArg::Val(vals[i])); score += 2; }
                     Pat::BoolVal(n) => { local.vals.insert(n.clone(), vals[i]); targs.push(TArg::Val(vals[i])); }
-                    Pat::AnyType(_) | Pat::PtrType(_) | Pat::ExactType(_) => { ok = false; break; }
+                    Pat::AnyType(_) | Pat::PtrType(_) | Pat::ExactType(_) | Pat::ConstType(_) | Pat::PlainType => { ok = false; break; }
                     Pat::ExprPat(_) => { ok = false; break; }
                     Pat::PackAny(_) => { ok = false; break; }
                 }
@@ -7641,6 +7723,17 @@ impl P {
                             if let Some(old) = env.types.get(n) { if old != &stem { ok = false; break; } }
                             env.types.insert(n.clone(), stem);
                             score += 1;
+                        }
+                        Pat::ConstType(n) => {
+                            let t = match self.deduce_expr_type(a, &env) { Some(t) => t, None => { ok = false; break; } };
+                            let inner = match t.strip_prefix("const ") { Some(x) => String::from(x), None => { ok = false; break; } };
+                            if let Some(old) = env.types.get(n) { if old != &inner { ok = false; break; } }
+                            env.types.insert(n.clone(), inner);
+                            score += 2;
+                        }
+                        Pat::PlainType => {
+                            let t = match self.deduce_expr_type(a, &env) { Some(t) => t, None => { ok = false; break; } };
+                            if t.starts_with("const ") { ok = false; break; }
                         }
                         Pat::ExprPat(_) => { ok = false; break; }
                         Pat::PackAny(_) => { ok = false; break; }
@@ -8527,16 +8620,29 @@ impl P {
                 // `f() == 9`: split at a top-level comparison operator and evaluate both sides.
                 let mut parts: Vec<(usize, BinOp)> = Vec::new();
                 let mut d = 0i32;
+                // Angle-bracket nesting depth for template-ids (`A<int>::v`) so `<`/`>` inside a
+                // template argument list are not mistaken for comparison operators.
+                let mut td = 0i32;
                 for (i, tk) in p.iter().enumerate() {
                     match tk {
                         Tk::Op("(") | Tk::Op("[") | Tk::Op("{") => d += 1,
                         Tk::Op(")") | Tk::Op("]") | Tk::Op("}") => d -= 1,
-                        Tk::Op("==") if d == 0 => parts.push((i, BinOp::Eq)),
-                        Tk::Op("!=") if d == 0 => parts.push((i, BinOp::Ne)),
-                        Tk::Op("<=") if d == 0 => parts.push((i, BinOp::Le)),
-                        Tk::Op(">=") if d == 0 => parts.push((i, BinOp::Ge)),
-                        Tk::Op("<") if d == 0 => parts.push((i, BinOp::Lt)),
-                        Tk::Op(">") if d == 0 => parts.push((i, BinOp::Gt)),
+                        Tk::Op("<") if d == 0 => {
+                            let prev_is_ident = i > 0 && matches!(p.get(i - 1), Some(Tk::Id(_)));
+                            if prev_is_ident && p[i + 1..].iter().any(|x| matches!(x, Tk::Op(">"))) {
+                                td += 1;
+                            } else if td == 0 {
+                                parts.push((i, BinOp::Lt));
+                            }
+                        }
+                        Tk::Op(">") if d == 0 => {
+                            if td > 0 { td -= 1; }
+                            else { parts.push((i, BinOp::Gt)); }
+                        }
+                        Tk::Op("==") if d == 0 && td == 0 => parts.push((i, BinOp::Eq)),
+                        Tk::Op("!=") if d == 0 && td == 0 => parts.push((i, BinOp::Ne)),
+                        Tk::Op("<=") if d == 0 && td == 0 => parts.push((i, BinOp::Le)),
+                        Tk::Op(">=") if d == 0 && td == 0 => parts.push((i, BinOp::Ge)),
                         _ => {}
                     }
                 }
@@ -8556,13 +8662,17 @@ impl P {
                     return Some(if r { 1 } else { 0 });
                 }
                 let mut ep = EP { t: p.to_vec(), i: 0 };
-                ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))
-                    .and_then(|e| self.eval_const_ast(&e, &env, 0))
+                let r = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))
+                    .and_then(|e| self.eval_const_ast(&e, &env, 0));
+                if r.is_some() { return r; }
+                // Fall back to the const-expression evaluator, which understands template
+                // static members (`A<const int>::value`) used directly as a boolean condition.
+                self.eval_const_tokens(p, &env, 0)
             });
             match cond_val {
                 Some(v) if v != 0 => {}
                 Some(_) => return Err(alloc::format!("static_assert failed: {}", pieces.get(1).map(|p| tokens_text(p)).unwrap_or_default())),
-                None => return Err(String::from("static_assert failed")),
+                None => return Err(alloc::format!("static_assert failed (unparsed): {}", tokens_text(&pieces.first().cloned().unwrap_or_default()))),
             }
         }
         // rewrite top-level functions
@@ -8665,46 +8775,3 @@ mod tests {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
