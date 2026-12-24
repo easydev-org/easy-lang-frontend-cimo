@@ -25,7 +25,8 @@
 //!     (`template<typename T> struct X<const T>`; `A<const int>` is a distinct argument from
 //!     `A<int>` in `static_assert`/`constexpr` contexts), `integral_constant<T, V>` with `typedef`
 //!     aliases, C++11 trailing return types (`auto f(T) -> T`, `auto f(T) -> decltype(x + x)`)
-//!     resolved per template instantiation,
+//!     resolved per template instantiation, C++ default arguments (`int b = 5`) parsed into the
+//!     shared IR and filled at the call site,
 //!     alias templates (`template<typename T> using Ptr = T*;`), `decltype`, `typename X::type`
 //!     dependent types, and mixed type/value explicit instantiation (`scale<int, 3>`); C++20 module
 //!     declarations (`export module`/`module`/`import`/`export { ... }`/`export namespace`);
@@ -237,7 +238,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
         meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
-        const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
+        const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new(), last_param_defaults: Vec::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // C++20 module declaration `export module name;` / `module name;` at top level (the
@@ -3023,6 +3024,7 @@ struct P {
     func_ptr_kinds: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, u8>>,
     /// Parameter kind order per function: function name -> [kind by position] (0/1/2).
     func_ptr_order: alloc::collections::BTreeMap<String, Vec<u8>>,
+    last_param_defaults: Vec<Option<Expr>>,
 }
 
 #[derive(Clone)]
@@ -3155,9 +3157,10 @@ impl P {
         self.cur_ptr_order = prev_po;
         // Prototype declaration `int add(int a, int b);` — no body (the definition may follow or
         // live in another translation unit).
+        let defaults = core::mem::take(&mut self.last_param_defaults);
         if self.at_op(";") {
             self.i += 1;
-            return Ok(Func { name, tparams: Vec::new(), params, ret, body: Vec::new(), is_static: false, is_export: false, defaults: Vec::new() });
+            return Ok(Func { name, tparams: Vec::new(), params, ret, body: Vec::new(), is_static: false, is_export: false, defaults });
         }
         self.eat_op("{")?;
         let prev_cf = core::mem::take(&mut self.cur_fields);
@@ -3174,9 +3177,9 @@ impl P {
         // instead of emitting it as a free function.
         if out_of_line_cls.is_some() {
             // The top-level loop routes `Class::method` to `out_of_line_methods` (with the body).
-            return Ok(Func { name: out_of_line_full, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
+            return Ok(Func { name: out_of_line_full, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults });
         }
-        let f = Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
+        let f = Func { name, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults };
         self.const_funcs.insert(f.name.clone(), f.clone());
         Ok(f)
     }
@@ -3977,6 +3980,7 @@ impl P {
     fn parse_params(&mut self) -> Result<Vec<(String, Ty)>, String> {
         self.eat_op("(")?;
         let mut ps = Vec::new();
+        self.last_param_defaults.clear();
         if self.at_op(")") { self.i += 1; return Ok(ps); }
         loop {
             // Annotation keywords in C++ parameter list (`const`, `struct`, `class`) are skipped.
@@ -4013,6 +4017,14 @@ impl P {
             if ptr_kind == 1 { self.ptr_vars.insert(n.clone()); } else { self.ptr_vars.remove(&n); }
             self.cur_ptr_order.push(ptr_kind);
             ps.push((n, t));
+            // C++ default argument `int b = 5`: parse the constant expression and remember it.
+            if self.at_op("=") {
+                self.i += 1;
+                let def = self.expr()?;
+                self.last_param_defaults.push(Some(def));
+            } else {
+                self.last_param_defaults.push(None);
+            }
             if self.at_op(",") { self.i += 1; } else { break; }
         }
         self.eat_op(")")?;
@@ -5319,6 +5331,7 @@ impl P {
                 meta_classes: Vec::new(), const_heap_pool: core::cell::RefCell::new(alloc::collections::BTreeMap::new()), arr_writeback: Vec::new(), proto_funcs: alloc::collections::BTreeMap::new(), out_of_line_methods: Vec::new(), meta_funcs: Vec::new(), meta_func_specs: Vec::new(), meta_consts: alloc::collections::BTreeMap::new(),
                 meta_cache: alloc::collections::BTreeMap::new(), generated_structs: Vec::new(), generated_funcs: Vec::new(),
                 concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
+                last_param_defaults: Vec::new(),
                 last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
                 generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
                 meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
