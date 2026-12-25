@@ -6518,56 +6518,89 @@ impl P {
                 return self.constraint_eval(&toks[1..toks.len() - 1], env, depth + 1);
             }
         }
-        // C++17 fold over a concept/constraint pack: `(P && ...)` / `(P || ...)`.
+        // C++17 fold over a concept/constraint pack. Four forms:
+        //   `(P && ...)` / `(P || ...)`        unary right fold
+        //   `(... && P)` / `(... || P)`        unary left fold
+        //   `(P && ... && init)`               binary right fold
+        //   `(init && ... && P)`               binary left fold
         if toks.len() >= 3 {
+            let mut fold: Option<(Vec<Tk>, bool, Option<Vec<Tk>>)> = None;
+            // right fold: `P op ...` (with optional trailing `op init`)
             let tail = &toks[toks.len() - 2..];
             if matches!(tail[0], Tk::Op("&&") | Tk::Op("||")) && matches!(tail[1], Tk::Op("...")) {
-                let pat = &toks[..toks.len() - 2];
-                let is_and = matches!(tail[0], Tk::Op("&&"));
+                fold = Some((toks[..toks.len() - 2].to_vec(), matches!(tail[0], Tk::Op("&&")), None));
+            }
+            // binary fold: `P op ... op init` / `init op ... op P` (for && / || the fold
+            // direction does not change the result)
+            if fold.is_none() && toks.len() >= 5 {
+                for i in 1..toks.len() - 2 {
+                    if matches!(toks[i], Tk::Op("&&") | Tk::Op("||")) && matches!(toks[i + 1], Tk::Op("...")) && matches!(toks[i + 2], Tk::Op("&&") | Tk::Op("||")) {
+                        fold = Some((toks[..i].to_vec(), matches!(toks[i], Tk::Op("&&")), Some(toks[i + 3..].to_vec())));
+                        break;
+                    }
+                }
+            }
+            // unary left fold: `(... op P)`
+            if fold.is_none() && matches!(toks[0], Tk::Op("...")) && matches!(toks[1], Tk::Op("&&") | Tk::Op("||")) {
+                fold = Some((toks[2..].to_vec(), matches!(toks[1], Tk::Op("&&")), None));
+            }
+
+            if let Some((pat, is_and, init)) = fold {
                 let mut atoms: Vec<String> = Vec::new();
                 let pack_names: Vec<String> = env.type_packs.keys().cloned().collect();
                 if pack_names.is_empty() {
                     // Fold over a single concept parameter (e.g. `AllNum<int>` where AllNum's body
                     // is `(Num<T> && ...)`): the fold expands to one evaluation of the pattern.
-                    return match self.constraint_eval(pat, env, depth + 1) {
+                    if let Some(init_toks) = &init {
+                        if is_and && self.constraint_eval(init_toks, env, depth + 1).is_none() { return None; }
+                        if !is_and && self.constraint_eval(init_toks, env, depth + 1).is_some() { return Some(alloc::vec![String::from("fold-init")]); }
+                    }
+                    return match self.constraint_eval(&pat, env, depth + 1) {
                         Some(a) => { for x in a { if !atoms.contains(&x) { atoms.push(x); } } Some(atoms) }
                         None => None,
                     };
                 }
-                if !pack_names.is_empty() {
-                    // Expand over the Cartesian product of the bound packs (typically one pack).
-                    let mut combos: Vec<BTreeMap<String, String>> = alloc::vec![BTreeMap::new()];
-                    for pn in &pack_names {
-                        let ts = env.type_packs.get(pn).cloned().unwrap_or_default();
-                        let mut next = Vec::new();
-                        for c in &combos {
-                            for t in &ts {
-                                let mut c2 = c.clone();
-                                c2.insert(pn.clone(), t.clone());
-                                next.push(c2);
-                            }
-                        }
-                        combos = next;
-                    }
-                    let mut any_ok = false;
-                    let mut all_ok = true;
-                    let mut combined: Vec<String> = Vec::new();
+                // Expand over the Cartesian product of the bound packs (typically one pack).
+                let mut combos: Vec<BTreeMap<String, String>> = alloc::vec![BTreeMap::new()];
+                for pn in &pack_names {
+                    let ts = env.type_packs.get(pn).cloned().unwrap_or_default();
+                    let mut next = Vec::new();
                     for c in &combos {
-                        let mut env2 = env.clone();
-                        for (k, v) in c { env2.types.insert(k.clone(), v.clone()); }
-                        match self.constraint_eval(pat, &env2, depth + 1) {
-                            Some(a) => { any_ok = true; for x in a { if !combined.contains(&x) { combined.push(x); } } }
-                            None => { all_ok = false; }
+                        for t in &ts {
+                            let mut c2 = c.clone();
+                            c2.insert(pn.clone(), t.clone());
+                            next.push(c2);
                         }
                     }
-                    if is_and {
-                        if all_ok { for x in combined { if !atoms.contains(&x) { atoms.push(x); } } return Some(atoms); }
-                        return None;
-                    } else if any_ok {
-                        return Some(combined);
-                    }
+                    combos = next;
+                }
+                // Empty pack: the init (when present) decides; otherwise `&&` is true, `||` is false.
+                let mut any_ok = false;
+                let mut all_ok = true;
+                let mut combined: Vec<String> = Vec::new();
+                if combos.is_empty() {
+                    // Empty pack: a binary fold uses its init; a unary fold is the operator's
+                    // identity (`&&` over nothing is true, `||` over nothing is false).
+                    let init_ok = match &init { Some(t) => self.constraint_eval(t, env, depth + 1).is_some(), None => is_and };
+                    if init_ok { return Some(alloc::vec![String::from("fold-empty")]); }
                     return None;
                 }
+                for c in &combos {
+                    let mut env2 = env.clone();
+                    for (k, v) in c { env2.types.insert(k.clone(), v.clone()); }
+                    match self.constraint_eval(&pat, &env2, depth + 1) {
+                        Some(a) => { any_ok = true; for x in a { if !combined.contains(&x) { combined.push(x); } } }
+                        None => { all_ok = false; }
+                    }
+                }
+                let init_ok = match &init { Some(t) => self.constraint_eval(t, env, depth + 1).is_some(), None => true };
+                if is_and {
+                    if all_ok && init_ok { for x in combined { if !atoms.contains(&x) { atoms.push(x); } } return Some(atoms); }
+                    return None;
+                } else if any_ok || (init.is_some() && init_ok) {
+                    return Some(combined);
+                }
+                return None;
             }
         }
         // top-level logical OR
@@ -7854,9 +7887,11 @@ impl P {
                 if let Some(cn) = &tp.concept {
                     let sat_atoms: Option<Vec<String>> = if tp.pack {
                         // A constrained pack `template<C... Ts>`: evaluate the concept against
-                        // the whole pack (so fold concepts like `(Num<T> && ...)` expand).
+                        // the whole pack (so fold concepts like `(Num<T> && ...)` expand). An
+                        // empty pack is vacuously constrained (`requires (C<Ts> && ...)`).
                         let ts = env.type_packs.get(&tp.name).cloned().unwrap_or_default();
-                        self.concept_atoms_pack(cn, &ts, depth + 1)
+                        if ts.is_empty() { Some(alloc::vec![alloc::format!("concept:{}", cn)]) }
+                        else { self.concept_atoms_pack(cn, &ts, depth + 1) }
                     } else if let Some(t) = env.types.get(&tp.name) {
                         self.concept_atoms(cn, t.as_str(), depth + 1)
                     } else { None };
