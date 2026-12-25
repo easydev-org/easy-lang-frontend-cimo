@@ -7623,9 +7623,32 @@ impl P {
                     let idx = self.eval_const_ast(i, env, depth + 1).ok_or(())?;
                     let val = self.eval_const_ast(v, env, depth + 1).ok_or(())?;
                     if idx < 0 { return Err(()); }
+                    // A local constexpr array that has not been materialized into the heap yet:
+                    // write directly into `env.arrays` (growing the block if needed).
+                    if let Expr::Var(name0) = a {
+                        let canon = env.aliases.get(name0).cloned().unwrap_or_else(|| name0.clone());
+                        if env.arrays.contains_key(&canon) && !env.ptr_vals.borrow().contains_key(&canon) {
+                            let arr = env.arrays.get_mut(&canon).ok_or(())?;
+                            let u = idx as usize;
+                            if u >= arr.len() { arr.resize(u + 1, 0); }
+                            arr[u] = val;
+                            return Ok(None);
+                        }
+                    }
                     // Pointer / array addressing in the linear const heap.
                     if let Some(base) = self.const_ptr_base_addr(a, env, depth + 1) {
-                            if self.const_heap_set(env, base.wrapping_add(idx), val) { return Ok(None); }
+                        if self.const_heap_set(env, base.wrapping_add(idx), val) { return Ok(None); }
+                        // Grow a materialized local array block in the heap if the index is past
+                        // the initial extent.
+                        let mut heap = env.heap.borrow_mut();
+                        for (b, block) in heap.iter_mut() {
+                            if *b == base {
+                                let u = idx as usize;
+                                if u >= block.len() { block.resize(u + 1, 0); }
+                                block[u] = val;
+                                return Ok(None);
+                            }
+                        }
                         return Err(());
                     }
                     if let Expr::Var(name0) = a {
