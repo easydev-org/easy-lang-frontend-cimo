@@ -446,10 +446,13 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 p.eat_op("=")?;
                 let start = p.i;
                 let mut depth = 0i32;
+                let mut ang = 0i32;
                 while !matches!(p.peek(), Tk::Eof) {
-                    if p.at_op("(") || p.at_op("{") || p.at_op("[") || p.at_op("<") { depth += 1; }
-                    else if p.at_op(")") || p.at_op("}") || p.at_op("]") || p.at_op(">") { depth -= 1; }
-                    else if p.at_op(";") && depth <= 0 { break; }
+                    if p.at_op("(") || p.at_op("{") || p.at_op("[") { depth += 1; }
+                    else if p.at_op(")") || p.at_op("}") || p.at_op("]") { depth -= 1; }
+                    else if p.at_op("<") { ang += 1; }
+                    else if p.at_op(">") { if ang > 0 { ang -= 1; } }
+                    else if p.at_op(";") && depth <= 0 && ang <= 0 { break; }
                     p.i += 1;
                 }
                 let toks = p.t[start..p.i].to_vec();
@@ -5349,7 +5352,8 @@ impl P {
         let right: Vec<Tk> = self.t[dot + 1..close].to_vec();
         let op_tok = |tk: &Tk| -> Option<BinOp> {
             match tk {
-                Tk::Op("+") => Some(BinOp::Add), Tk::Op("*") => Some(BinOp::Mul),
+                Tk::Op("+") => Some(BinOp::Add), Tk::Op("-") => Some(BinOp::Sub), Tk::Op("*") => Some(BinOp::Mul),
+                Tk::Op("/") => Some(BinOp::Div), Tk::Op("%") => Some(BinOp::Mod),
                 Tk::Op("&&") => Some(BinOp::And), Tk::Op("||") => Some(BinOp::Or),
                 _ => None,
             }
@@ -6744,6 +6748,46 @@ impl P {
     fn requires_expr_ok(&mut self, req: &[Tk], env: &MetaEnv, depth: usize) -> bool {
         if depth > 32 { return false; }
         if req.is_empty() { return true; }
+        // `sizeof(expr)` / `sizeof(T)` requirements: rewrite to the compile-time integer size so
+        // comparisons like `requires(T a) { sizeof(a) > 0; }` evaluate against the real type.
+        if req.iter().any(|t| matches!(t, Tk::Id(w) if w == "sizeof")) {
+            let mut pre: Vec<Tk> = Vec::new();
+            let mut i = 0usize;
+            while i < req.len() {
+                if matches!(&req[i], Tk::Id(w) if w == "sizeof") && matches!(req.get(i + 1), Some(Tk::Op("("))) {
+                    let start = i + 2;
+                    let mut j = start;
+                    let mut d = 1i32;
+                    while j < req.len() {
+                        match &req[j] { Tk::Op("(") => d += 1, Tk::Op(")") => { d -= 1; if d == 0 { break; } }, _ => {} }
+                        j += 1;
+                    }
+                    let inner = &req[start..j];
+                    let text = tokens_text(inner);
+                    // `sizeof(var)` where `var` is a requires-expression parameter bound in
+                    // `env.types`: use the parameter's type.
+                    let var_ty = if inner.len() == 1 { if let Tk::Id(w) = &inner[0] { env.types.get(w).cloned() } else { None } } else { None };
+                    let sz = match var_ty {
+                        Some(t) => meta_sizeof_text(&t),
+                        None => match self.resolve_meta_type_tokens(inner, env, depth + 1) {
+                            Some(t) => meta_sizeof_text(&t),
+                            None => meta_sizeof_text(&subst_type_text(&text, env)),
+                        },
+                    };
+                    pre.push(Tk::Num(sz));
+                    i = j + 1;
+                    continue;
+                }
+                pre.push(req[i].clone());
+                i += 1;
+            }
+            // Now the requirement is a plain constant comparison (`4 > 0`): evaluate it.
+            if pre.len() == 1 && matches!(pre[0], Tk::Num(_)) { return true; }
+            if let Some(v) = self.eval_const_tokens(&pre, env, depth + 1) {
+                return v != 0;
+            }
+            return self.requires_expr_ok(&pre, env, depth + 1);
+        }
         // `typename X::member` / `X::member` type requirement: satisfied when X is a class that
         // declares the nested type/alias (`typedef T type;` / `using type = T;`), or when X is
         // a dependent template parameter with no known class definition (unknown -> true).
@@ -8339,10 +8383,17 @@ impl P {
             if has_init { return Some(Some(init)); }
             return Some(Some(Expr::Int(0)));
         }
+        if !has_init {
+            // Unary right fold `(pack op ...)`: `e0 op (e1 op (... op e_{n-1}))`.
+            let mut acc = elems[elems.len() - 1].clone();
+            for el in elems[..elems.len() - 1].iter().rev() {
+                acc = Expr::Bin(bop, alloc::boxed::Box::new(el.clone()), alloc::boxed::Box::new(acc));
+            }
+            return Some(self.rewrite_expr(acc, env, depth + 1));
+        }
         // Binary left fold `(init op ... op pack)`: operand is the pack.
-        let mut acc = if has_init { init } else { elems[0].clone() };
-        let start = if has_init { 0 } else { 1 };
-        for el in &elems[start..] {
+        let mut acc = init;
+        for el in &elems {
             acc = Expr::Bin(bop, alloc::boxed::Box::new(acc), alloc::boxed::Box::new(el.clone()));
         }
         Some(self.rewrite_expr(acc, env, depth + 1))
