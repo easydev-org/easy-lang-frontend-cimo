@@ -4579,6 +4579,12 @@ impl P {
                 return Ok(Stmt::Let(n, None, e));
             }
         }
+        // Local `constexpr int x = e;` / `const int x = e;`: skip the qualifier so the
+        // following typed declaration branch parses the variable.
+        if (self.at_kw("constexpr") || self.at_kw("const")) && matches!(self.peek_n(1), Tk::Id(w) if matches!(w.as_str(), "int" | "long" | "bool" | "double" | "float" | "const" | "constexpr" | "auto")) {
+            while self.at_kw("constexpr") || self.at_kw("const") { self.i += 1; }
+            return self.parse_stmt();
+        }
         if self.at_kw("int") || self.at_kw("let") || self.at_kw("const") || self.at_kw("auto")
             || self.at_kw("var") || self.at_kw("float") || self.at_kw("double") || self.at_kw("bool")
             || self.at_kw("String") || self.at_kw("string") || self.at_kw("char") || self.at_kw("void") {
@@ -5024,6 +5030,19 @@ impl P {
             self.eat_op(")")?;
             let body = self.parse_block_as_stmts()?;
             return Ok(Stmt::ForEach(var, coll, body));
+        }
+        if self.at_kw("do") {
+            self.i += 1;
+            let body = self.parse_block_as_stmts()?;
+            if self.at_kw("while") { self.i += 1; } else { return Err("cimo: expected while after do".into()); }
+            self.eat_op("(")?;
+            let c = self.expr()?;
+            self.eat_op(")")?;
+            self.eat_op(";")?;
+            // `do body while (c)` = body once, then repeat while c (body runs at least once).
+            let mut stmts = body.clone();
+            stmts.push(Stmt::While(c, body));
+            return Ok(Stmt::Block(stmts));
         }
         if self.at_kw("while") {
             self.i += 1;
