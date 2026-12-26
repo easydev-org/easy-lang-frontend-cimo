@@ -3938,10 +3938,14 @@ impl P {
     /// compile-time template engine instead of easy-lang-frontend-core type monomorphization).
     fn parse_template_func_with(&mut self, params: Vec<TParam>, is_spec: bool, meta_base: bool) -> Result<Func, String> {
         let is_meta = meta_base && !is_spec;
-        while self.at_kw("constexpr") || self.at_kw("inline") { self.i += 1; }
+        let mut t_is_constexpr = false;
+        while self.at_kw("constexpr") || self.at_kw("inline") { if self.at_kw("constexpr") { t_is_constexpr = true; } self.i += 1; }
         let concept_body = self.upcoming_body_uses_concept();
-        if meta_base || self.header_uses_meta() || concept_body {
-            return self.parse_meta_func_body(params, is_spec, meta_base || concept_body);
+        // `template<typename T> constexpr T sq(T x)`: constexpr type-only templates are evaluated
+        // at compile time when called in constant contexts (`static_assert(sq<int>(5) == 25)`),
+        // so route them through the meta engine too (which records them as const functions).
+        if meta_base || self.header_uses_meta() || concept_body || t_is_constexpr {
+            return self.parse_meta_func_body(params, is_spec, meta_base || concept_body || t_is_constexpr);
         }
         let ret = self.ty()?;
         // Templated return type (`Box<T> operator+`, `Box<int> make()`): consume the template
@@ -6975,8 +6979,15 @@ impl P {
         let mut targs: Vec<TArg> = Vec::new();
         for piece in Self::split_commas(&inner) {
             let mut ep = EP { t: piece.clone(), i: 0 };
-            let e = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))?;
-            targs.push(self.eval_targ_expr(&e, env, depth + 1)?);
+            if let Some(e) = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof)) {
+                if let Some(t) = self.eval_targ_expr(&e, env, depth + 1) { targs.push(t); continue; }
+            }
+            // A bare type name (`int`, `double`, a class type) that the expression parser does
+            // not accept as a value: treat as a type template argument.
+            let txt = tokens_text(&piece);
+            let txt = txt.trim().to_string();
+            if txt.is_empty() { return None; }
+            targs.push(TArg::Type(norm_meta_type(&txt)));
         }
         // optional call arguments `(...)`
         let mut vals: Vec<i64> = Vec::new();
@@ -7519,7 +7530,16 @@ impl P {
                 // user constexpr function / generated meta function: callee shares this env's
                 // heap/object arenas so allocations and returned pointers are visible afterwards.
                 let prev_arena = self.const_arena.borrow_mut().replace(ConstArena { heap: env.heap.clone(), objs: env.objs.clone(), ptr_vals: env.ptr_vals.clone(), ptr_names: env.ptr_names.clone() });
-                let r = self.eval_named_func_const(n, &vals, depth + 1);
+                let r = if self.meta_funcs.iter().any(|mf| mf.func.name == *n) && !self.generated_funcs.iter().any(|f| f.name == *n) {
+                    // A template call with deduced arguments (`sq(5)` where `template<typename T>
+                    // constexpr T sq(T x)`): instantiate by argument types, then evaluate.
+                    match self.instantiate_meta_func_by_targs(n, None, vals.len(), args, depth + 1) {
+                        Some((m, _)) => self.eval_named_func_const(&m, &vals, depth + 1),
+                        None => None,
+                    }
+                } else {
+                    self.eval_named_func_const(n, &vals, depth + 1)
+                };
                 *self.const_arena.borrow_mut() = prev_arena;
                 // Copy-out: record mutated array arguments for the caller's env (applied after
                 // the enclosing statement so the caller observes the updates).
