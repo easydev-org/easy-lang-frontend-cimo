@@ -237,7 +237,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
-        meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0,
+        meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0, meta_inst_depth: 0,
         const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new(), last_param_defaults: Vec::new(), last_param_types: Vec::new(), declared_param_types: alloc::collections::BTreeMap::new(), cur_func_name_for_params: String::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
@@ -2980,6 +2980,7 @@ struct P {
     generated_aliases: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, String>>,
     meta_env_cache: alloc::collections::BTreeMap<String, (String, MetaEnv)>,
     const_eval_depth: usize,
+    meta_inst_depth: usize,
     instantiating: alloc::collections::BTreeSet<String>,
     const_funcs: alloc::collections::BTreeMap<String, Func>,
     /// Plain struct definitions seen during parsing (for constexpr `new T(args)` struct
@@ -5392,7 +5393,7 @@ impl P {
                 last_param_defaults: Vec::new(), last_param_types: Vec::new(), declared_param_types: alloc::collections::BTreeMap::new(), cur_func_name_for_params: String::new(),
                 last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
                 generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
-                meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0,
+                meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0, meta_inst_depth: 0,
                 const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
                 meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
                 concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
@@ -7814,6 +7815,17 @@ impl P {
     /// name on success, None on SFINAE failure). `arg_exprs` may be empty for const contexts.
     fn instantiate_meta_func_by_targs(&mut self, base: &str, targs: Option<&[TArg]>, arity: usize, arg_exprs: &[Expr], depth: usize) -> Option<(String, MetaEnv)> {
         if depth > 768 { return None; }
+        // Explicit recursion guard: recursive template instantiation frames are large, so a
+        // runaway recursion (e.g. `fact<N>()` calling `fact<N - 1>()` without a constexpr guard)
+        // would overflow the host stack before the depth limit is reached.
+        if self.meta_inst_depth >= 200 { return None; }
+        self.meta_inst_depth += 1;
+        let r = self.instantiate_meta_func_by_targs_inner(base, targs, arity, arg_exprs, depth);
+        self.meta_inst_depth -= 1;
+        r
+    }
+
+    fn instantiate_meta_func_by_targs_inner(&mut self, base: &str, targs: Option<&[TArg]>, arity: usize, arg_exprs: &[Expr], depth: usize) -> Option<(String, MetaEnv)> {
         // Build candidate list: (score, is_spec, env, header, body_ast)
         let mut cands: Vec<Cand> = Vec::new();
         // explicit specializations first
