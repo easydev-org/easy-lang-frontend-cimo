@@ -237,7 +237,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         concrete_funcs: alloc::collections::BTreeSet::new(), decl_params: Vec::new(), cur_consts: Vec::new(),
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
-        meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
+        meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0,
         const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new(), last_param_defaults: Vec::new(), last_param_types: Vec::new(), declared_param_types: alloc::collections::BTreeMap::new(), cur_func_name_for_params: String::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
@@ -2979,6 +2979,7 @@ struct P {
     generated_consts: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, i64>>,
     generated_aliases: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, String>>,
     meta_env_cache: alloc::collections::BTreeMap<String, (String, MetaEnv)>,
+    const_eval_depth: usize,
     instantiating: alloc::collections::BTreeSet<String>,
     const_funcs: alloc::collections::BTreeMap<String, Func>,
     /// Plain struct definitions seen during parsing (for constexpr `new T(args)` struct
@@ -5391,7 +5392,7 @@ impl P {
                 last_param_defaults: Vec::new(), last_param_types: Vec::new(), declared_param_types: alloc::collections::BTreeMap::new(), cur_func_name_for_params: String::new(),
                 last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
                 generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
-                meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(),
+                meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0,
                 const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
                 meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
                 concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
@@ -7468,6 +7469,14 @@ impl P {
 
     fn eval_named_func_const(&mut self, name: &str, vals: &[i64], depth: usize) -> Option<i64> {
         if depth > 1024 { return None; }
+        if self.const_eval_depth > 256 { return None; }
+        self.const_eval_depth += 1;
+        let result = self.eval_named_func_const_inner(name, vals, depth);
+        self.const_eval_depth -= 1;
+        result
+    }
+
+    fn eval_named_func_const_inner(&mut self, name: &str, vals: &[i64], depth: usize) -> Option<i64> {
         // generated meta function or constexpr function or template instance
         let f = self.generated_funcs.iter().find(|f| f.name == name).cloned()
             .or_else(|| self.const_funcs.get(name).cloned());
@@ -7478,7 +7487,17 @@ impl P {
             }
             let pk = self.func_ptr_kinds.get(name).cloned().unwrap_or_default();
             for (i, (pn, _)) in f.params.iter().enumerate() {
-                env.vals.insert(pn.clone(), *vals.get(i).unwrap_or(&0));
+                // Trailing default parameter values (`constexpr int f(int a, int b = 10)`): when
+                // the call omits the argument, evaluate the declared default in the caller's
+                // constant context.
+                let v = match vals.get(i) {
+                    Some(v) => *v,
+                    None => match f.defaults.get(i).cloned().flatten() {
+                        Some(d) => self.eval_const_ast(&d, &env, depth + 1).unwrap_or(0),
+                        None => 0,
+                    },
+                };
+                env.vals.insert(pn.clone(), v);
                 if pk.get(pn).copied().unwrap_or(0) > 0 { env.ptrs.insert(pn.clone(), true); }
             }
             // Heap/object arenas are Rc-shared with the caller (`MetaEnv`), so callee
