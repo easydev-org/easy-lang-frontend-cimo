@@ -2078,6 +2078,8 @@ struct MetaHeader {
     param_packs: Vec<bool>,
     /// C++20 requires-clause constraint tokens (empty when unconstrained).
     requires: Vec<Tk>,
+    /// Per-parameter default argument tokens (`int b = N`), aligned with `params`.
+    param_defaults: Vec<Option<Vec<Tk>>>,
 }
 
 #[derive(Clone)]
@@ -3823,9 +3825,25 @@ impl P {
         let pspan = &t[lp + 1..rp];
         let mut params: Vec<(Vec<Tk>, String)> = Vec::new();
         let mut packs: Vec<bool> = Vec::new();
+        let mut pdefaults: Vec<Option<Vec<Tk>>> = Vec::new();
         if !pspan.is_empty() {
             for piece in Self::split_commas(pspan) {
                 if piece.is_empty() { continue; }
+                // Split a trailing default argument `int b = N` at top-level `=`.
+                let mut decl: Vec<Tk> = piece.clone();
+                let mut def_toks: Option<Vec<Tk>> = None;
+                {
+                    let mut d = 0i32;
+                    for (k, tk) in piece.iter().enumerate() {
+                        match tk {
+                            Tk::Op("(") | Tk::Op("<") | Tk::Op("[") | Tk::Op("{") => d += 1,
+                            Tk::Op(")") | Tk::Op(">") | Tk::Op("]") | Tk::Op("}") => d -= 1,
+                            Tk::Op("=") if d == 0 => { decl = piece[..k].to_vec(); def_toks = Some(piece[k + 1..].to_vec()); break; }
+                            _ => {}
+                        }
+                    }
+                }
+                let piece = decl;
                 // parameter name = last Id token
                 let mut nm_idx = None;
                 for (i, tk) in piece.iter().enumerate().rev() {
@@ -3848,6 +3866,7 @@ impl P {
                 }
                 params.push((ty_toks, pname));
                 packs.push(is_pack);
+                pdefaults.push(def_toks);
             }
         }
         // Trailing requires-clause after the parameter list (and optional trailing return type):
@@ -3862,7 +3881,7 @@ impl P {
             trailing_requires = t[rq..hend].to_vec();
         }
         self.i = hend;
-        Ok((MetaHeader { ret: ret_toks, ret_ptr, params, param_packs: packs, requires: trailing_requires }, fname, spec_args))
+        Ok((MetaHeader { ret: ret_toks, ret_ptr, params, param_packs: packs, requires: trailing_requires, param_defaults: pdefaults }, fname, spec_args))
     }
 
     /// Does the upcoming function declaration body use a concept-id (`C<...>`) or a requires
@@ -3970,7 +3989,7 @@ impl P {
             let f = Func { name, tparams: tparam_names(params.clone()), params: params_ast, ret, body: Vec::new(), is_static: false, is_export: false, defaults: Vec::new() };
             if !params.is_empty() {
                 self.func_params.insert(f.name.clone(), params.clone());
-                self.meta_func_headers.insert(f.name.clone(), MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new(), requires: Vec::new() });
+                self.meta_func_headers.insert(f.name.clone(), MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new(), requires: Vec::new(), param_defaults: Vec::new() });
             }
             return Ok(f);
         }
@@ -3984,7 +4003,7 @@ impl P {
         if is_meta {
             self.func_params.insert(name.clone(), params.clone());
             let f = Func { name, tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
-            self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern: Vec::new(), header: MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new(), requires: Vec::new() } });
+            self.meta_funcs.push(MetaFunc { func: f.clone(), params, pattern: Vec::new(), header: MetaHeader { ret: Vec::new(), ret_ptr: false, params: Vec::new(), param_packs: Vec::new(), requires: Vec::new(), param_defaults: Vec::new() } });
             return Ok(f);
         }
         if meta_base && is_spec {
@@ -4000,7 +4019,7 @@ impl P {
                 else { Pat::AnyType(String::new()) }
             }).collect();
             let f = Func { name: alloc::format!("{}__{}", name, spec_args.join("_")), tparams: Vec::new(), params: params_ast, ret, body, is_static: false, is_export: false, defaults: Vec::new() };
-            self.meta_func_specs.push((name.clone(), pattern, f.clone(), MetaHeader { ret: alloc::vec![Tk::Id(String::from("int"))], ret_ptr: false, params: f.params.iter().map(|(n, _)| (alloc::vec![Tk::Id(String::from("int"))], n.clone())).collect(), param_packs: Vec::new(), requires: Vec::new() }));
+            self.meta_func_specs.push((name.clone(), pattern, f.clone(), MetaHeader { ret: alloc::vec![Tk::Id(String::from("int"))], ret_ptr: false, params: f.params.iter().map(|(n, _)| (alloc::vec![Tk::Id(String::from("int"))], n.clone())).collect(), param_packs: Vec::new(), requires: Vec::new(), param_defaults: Vec::new() }));
             return Ok(f);
         }
         if is_spec && !spec_args.is_empty() {
@@ -8025,12 +8044,29 @@ impl P {
                         if !self.bind_deduced_pat(&pat, a, &mut env, &mut score, depth + 1) { ok = false; break; }
                     }
                 } else {
-                    if mf.func.params.len() != arity { continue; }
-                    if header.params.len() != arity { continue; }
-                    for i in 0..arity {
+                    if mf.func.params.len() != header.params.len() { continue; }
+                    let total = header.params.len();
+                    let required = header.param_defaults.iter().filter(|d| d.is_none()).count();
+                    if arity > total || arity < required { continue; }
+                    for i in 0..total {
                         let tt = &header.params[i].0;
                         let pat = parse_pat_tokens(tt, &mf.params);
-                        let a = &arg_exprs[i];
+                        let a_opt: Option<&Expr> = arg_exprs.get(i);
+                        if a_opt.is_none() {
+                            // Omitted trailing argument: fill from the declared default (`int b = N`).
+                            let def_toks = match header.param_defaults.get(i).and_then(|d| d.clone()) { Some(d) => d, None => { ok = false; break; } };
+                            let darg = match &pat {
+                                Pat::AnyVal(_) | Pat::BoolVal(_) | Pat::ExactVal(_) => {
+                                    match self.eval_const_tokens(&def_toks, &env, depth + 1) { Some(v) => TArg::Val(v), None => { ok = false; break; } }
+                                }
+                                _ => {
+                                    match self.resolve_meta_type_tokens(&def_toks, &env, depth + 1) { Some(t) => TArg::Type(t), None => { ok = false; break; } }
+                                }
+                            };
+                            if !pat_match(&pat, &darg, &mut env) { ok = false; break; }
+                            continue;
+                        }
+                        let a = a_opt.unwrap();
                     match &pat {
                         Pat::AnyVal(n) | Pat::BoolVal(n) => {
                             let v = match self.eval_const_ast(a, &env, depth + 1) {
@@ -8246,7 +8282,28 @@ impl P {
                 let body_res = self.rewrite_stmts(cand.body.clone(), &body_env, depth + 1);
                 self.local_var_types = saved_locals;
                 let body = body_res?;
-                let f = Func { name: mangled.clone(), tparams: Vec::new(), params, ret: ty_from_meta_type(ret), body, is_static: false, is_export: false, defaults: Vec::new() };
+                // Rewrite declared default arguments (`int b = N`) under the instantiation env
+                // so runtime calls omitting trailing args receive concrete default expressions.
+                let mut defaults: Vec<Option<Expr>> = Vec::new();
+                for d in cand.header.param_defaults.iter() {
+                    match d {
+                        Some(toks) => {
+                            let mut ep = EP { t: toks.clone(), i: 0 };
+                            let dexpr = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof));
+                            match dexpr {
+                                Some(de) => {
+                                    let saved_locals = core::mem::take(&mut self.local_var_types);
+                                    let rw = self.rewrite_expr(de, &cand.env, depth + 1);
+                                    self.local_var_types = saved_locals;
+                                    defaults.push(rw.map(Some).unwrap_or(None));
+                                }
+                                None => defaults.push(None),
+                            }
+                        }
+                        None => defaults.push(None),
+                    }
+                }
+                let f = Func { name: mangled.clone(), tparams: Vec::new(), params, ret: ty_from_meta_type(ret), body, is_static: false, is_export: false, defaults };
                 // preserve the declared source parameter names where possible
                 let _ = f0;
                 self.generated_funcs.push(f);
