@@ -5885,8 +5885,21 @@ impl P {
                     }
                     matches!(self.t.get(j), Some(Tk::Op("(")) | Some(Tk::Op("{")))
                 };
-                if is_lambda && self.at_op("]") {
-                    self.i += 1;
+                if is_lambda {
+                    // Capture list: skip to the matching `]` (the opening `[` was consumed as
+                    // the primary token; empty `[]`, by-copy `[x]`/`[=]`, by-reference `[&x]`/`[&]`,
+                    // `this`). Captured locals are captured by the shared lambda lifting's
+                    // free-variable analysis.
+                    let mut d = 1i32;
+                    while let Some(tk) = self.t.get(self.i) {
+                        self.i += 1;
+                        match tk {
+                            Tk::Op("[") => d += 1,
+                            Tk::Op("]") => { d -= 1; if d == 0 { break; } }
+                            Tk::Eof => break,
+                            _ => {}
+                        }
+                    }
                     let mut params: Vec<String> = Vec::new();
                     if self.at_op("(") {
                         self.i += 1;
@@ -9334,3 +9347,14 @@ mod tests {
         }
     }
 }
+
+
+
+
+
+
+
+
+
+
+
