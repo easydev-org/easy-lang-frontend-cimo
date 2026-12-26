@@ -4857,13 +4857,18 @@ impl P {
         // `vector<T> name;` / `vector<T> name = ...` / `std::vector<T> name` — a growable list.
         // (`std::` is tokenized as `std :: vector`.)
         {
-            let is_vec = self.at_kw("vector")
-                || (self.at_kw("std") && matches!(self.peek_n(1), Tk::Op("::"))
-                    && matches!(self.peek_n(2), Tk::Id(w) if w == "vector"));
+            let container_kw = |p: &Self| -> Option<&'static str> {
+                let simple = if p.at_kw("std") && matches!(p.peek_n(1), Tk::Op("::")) {
+                    match p.peek_n(2) { Tk::Id(w) if matches!(w.as_str(), "vector" | "deque" | "list" | "set" | "map" | "unordered_map" | "unordered_set") => Some(match w.as_str() { "vector" => "vector", "deque" => "deque", "list" => "list", "set" => "set", "map" => "map", "unordered_map" => "map", _ => "set" }), _ => None }
+                } else { match p.peek() { Tk::Id(w) if matches!(w.as_str(), "vector" | "deque" | "list") => Some(match w.as_str() { "vector" => "vector", "deque" => "deque", _ => "list" }), _ => None } };
+                simple
+            };
+            let is_vec = container_kw(self).is_some();
             if is_vec {
-                // advance past `vector`
-                while !self.at_kw("vector") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
-                self.i += 1; // vector
+                let kw = container_kw(self).unwrap();
+                // advance past the container keyword
+                while !self.at_kw(kw) && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
+                self.i += 1; // container keyword
                 if self.at_op("<") {
                     let mut depth = 0i32;
                     while !matches!(self.peek(), Tk::Eof) {
