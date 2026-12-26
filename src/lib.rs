@@ -238,7 +238,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
         last_was_meta: false, in_template: false, inst_depth: 0, last_pattern: None, known_templates: Vec::new(), last_func_spec: None,
         generated_consts: alloc::collections::BTreeMap::new(), generated_aliases: alloc::collections::BTreeMap::new(),
         meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0, meta_inst_depth: 0,
-        const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new(), last_param_defaults: Vec::new(), last_param_types: Vec::new(), declared_param_types: alloc::collections::BTreeMap::new(), cur_func_name_for_params: String::new() };
+        const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(), meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(), concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), nested_aliases: alloc::collections::BTreeMap::new(), nested_types: alloc::collections::BTreeMap::new(), nested_structs: Vec::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new(), last_param_defaults: Vec::new(), last_param_types: Vec::new(), declared_param_types: alloc::collections::BTreeMap::new(), cur_func_name_for_params: String::new() };
     let mut ast = Ast::new().with_memory(MemoryModel::Arc); // C++ objects => ARC
     while !matches!(p.peek(), Tk::Eof) {
         // C++20 module declaration `export module name;` / `module name;` at top level (the
@@ -634,6 +634,7 @@ pub fn parse_ok(src: &str) -> Result<Ast, String> {
                 p.meta_classes.push(MetaClass { base: sd.name.clone(), params: Vec::new(), pattern: Vec::new(), sd: sd.clone(), consts, aliases, ftypes: p.struct_field_types.get(&sd.name).cloned().unwrap_or_default() });
             }
             ast.structs.push(sd);
+            for ns in p.nested_structs.drain(..) { ast.structs.push(ns); }
             // A plain class may be used as a template argument (`enable_if<true, int>`): register
             // it in the meta class table too (an explicit specialization often follows later and
             // outranks it by specificity).
@@ -3044,6 +3045,12 @@ struct P {
     guide_map: alloc::collections::BTreeMap<String, (Vec<String>, Vec<Tk>, Vec<TParam>)>,
     /// struct name -> [(field name, declared type name)] for nested-struct default construction.
     struct_field_types: alloc::collections::BTreeMap<String, Vec<(String, String)>>,
+    /// Nested type aliases declared inside a struct (`struct Outer { typedef int t; }` -> `Outer::t`).
+    nested_aliases: alloc::collections::BTreeMap<String, Vec<(String, Vec<Tk>)>>,
+    /// Nested class names (`Outer::Inner` -> concrete struct name `Inner`).
+    nested_types: alloc::collections::BTreeMap<String, String>,
+    /// Nested class declarations collected while parsing outer structs (emitted into the AST).
+    nested_structs: Vec<StructDecl>,
     /// instantiated struct name -> field -> resolved class name (for nested method dispatch).
     inst_field_classes: alloc::collections::BTreeMap<String, alloc::collections::BTreeMap<String, String>>,
     /// Field names of the struct whose methods are currently being rewritten (implicit `this.`
@@ -4256,7 +4263,19 @@ impl P {
             }
         }
         let prev_fields = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _)| n.clone()).collect());
+        let mut nested_aliases: Vec<(String, Vec<Tk>)> = Vec::new();
         while !self.at_op("}") {
+            // Nested class declaration (`struct Outer { struct Inner { typedef int t; }; };`):
+            // parse it so its nested aliases can be addressed as `Outer::Inner::t` in requires.
+            if self.at_kw("struct") || self.at_kw("class") {
+                let inner = self.parse_struct()?;
+                if let Some(inner_aliases) = self.nested_aliases.get(&inner.name).cloned() {
+                    self.nested_aliases.insert(alloc::format!("{}::{}", base_name, inner.name), inner_aliases);
+                }
+                self.nested_types.insert(alloc::format!("{}::{}", base_name, inner.name), inner.name.clone());
+                self.nested_structs.push(inner);
+                continue;
+            }
             // `static const int value = expr;` / `static constexpr ...` compile-time constant.
             if self.at_kw("static") || self.at_kw("constexpr") || self.at_kw("const") || self.at_kw("inline") {
                 let save = self.i;
@@ -4309,6 +4328,7 @@ impl P {
                         while !self.at_op(";") && !matches!(self.peek(), Tk::Eof) { self.i += 1; }
                         let toks = self.t[start..self.i].to_vec();
                         self.eat_op(";")?;
+                        nested_aliases.push((aname.clone(), toks.clone()));
                         self.cur_aliases.push((aname, toks));
                         continue;
                     }
@@ -4329,6 +4349,7 @@ impl P {
                     if let Tk::Id(aname) = &toks[toks.len() - 1] {
                         if matches!(toks[toks.len() - 2], Tk::Id(_)) {
                             let rhs = toks[..toks.len() - 1].to_vec();
+                            nested_aliases.push((aname.clone(), rhs.clone()));
                             self.cur_aliases.push((aname.clone(), rhs));
                             continue;
                         }
@@ -4426,6 +4447,13 @@ impl P {
         let mut seen = alloc::collections::BTreeSet::new();
         fields.retain(|(n, _)| seen.insert(n.clone()));
         self.struct_field_types.insert(base_name.clone(), field_type_names);
+        if !nested_aliases.is_empty() {
+            let key = alloc::format!("{}::__nested_aliases", name);
+            let _ = key;
+            // Remember nested type aliases for `requires { typename T::Inner::t; }` checks.
+            self.nested_aliases.insert(name.clone(), nested_aliases.clone());
+            if base_name != name { self.nested_aliases.insert(base_name.clone(), nested_aliases.clone()); }
+        }
         Ok(StructDecl { name, tparams, base, ifaces: extra_bases, fields, methods })
     }
 
@@ -4512,14 +4540,29 @@ impl P {
             let head_alias = head_alias || matches!(self.peek(), Tk::Id(w) if self.alias_templates.contains_key(w));
             if head_alias {
                 let save_a = self.i;
-                let _base = self.ident()?;
+                let base_nm = self.ident()?;
                 if self.at_op("<") { let _ = self.parse_template_args_exprs(); }
                 // skip a `::member` chain
                 while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 2; }
                 while self.at_op("*") || self.at_op("&") { self.i += 1; }
                 if matches!(self.peek(), Tk::Id(_)) {
                     let name = self.ident()?;
-                    let e = if self.at_op("=") { self.i += 1; let e = self.expr()?; self.eat_op(";")?; e } else { self.eat_op(";")?; Expr::Int(0) };
+                    let e = if self.at_op("=") { self.i += 1; let e = self.expr()?; self.eat_op(";")?; e } else {
+                        self.eat_op(";")?;
+                        // `using Q = P; Q q;` where P is a struct: default-construct P.
+                        let mut resolved = base_nm.clone();
+                        for _ in 0..8 {
+                            if let Some(rhs) = self.global_aliases.get(&resolved) {
+                                let rt = tokens_text(rhs);
+                                let first = rt.split_whitespace().next().unwrap_or("").to_string();
+                                if first.is_empty() || first == resolved { break; }
+                                resolved = first;
+                            } else { break; }
+                        }
+                        if self.struct_field_types.contains_key(&resolved) || self.const_struct_defs.contains_key(&resolved) {
+                            Expr::Call(alloc::format!("__new_{}", resolved), Vec::new())
+                        } else { Expr::Int(0) }
+                    };
                     return Ok(Stmt::Let(name, None, e));
                 }
                 self.i = save_a;
@@ -4541,8 +4584,11 @@ impl P {
         // Dependent member type `A::value_type y = 3;` / `A::T y;`.
         if matches!(self.peek(), Tk::Id(w) if !is_c_keyword(w)) && matches!(self.peek_n(1), Tk::Op("::")) {
             let save_d = self.i;
-            let _ = self.ident()?;
-            while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 2; }
+            let mut chain = self.ident()?.to_string();
+            while self.at_op("::") && matches!(self.peek_n(1), Tk::Id(_)) {
+                self.i += 1;
+                if let Ok(seg) = self.ident() { chain = alloc::format!("{}::{}", chain, seg); }
+            }
             while self.at_op("*") || self.at_op("&") { self.i += 1; }
             if matches!(self.peek(), Tk::Id(_)) {
                 let name = self.ident()?;
@@ -4554,6 +4600,9 @@ impl P {
                 }
                 if self.at_op(";") {
                     self.i += 1;
+                    if let Some(t) = self.nested_types.get(&chain) {
+                        return Ok(Stmt::Let(name, None, Expr::Call(alloc::format!("__new_{}", t), Vec::new())));
+                    }
                     return Ok(Stmt::Let(name, None, Expr::Int(0)));
                 }
             }
@@ -4621,10 +4670,14 @@ impl P {
             let name_after = (after_ptr && matches!(self.peek_n(2), Tk::Id(_)))
                 || (matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("=") | Tk::Op(";")));
             if name_after {
-                let ty = self.ident()?;
+                let mut ty = self.ident()?;
                 let is_ptr = self.at_op("*");
                 while self.at_op("*") || self.at_op("&") { self.i += 1; }
                 let n = self.ident()?;
+                if let Some(resolved) = self.global_aliases.get(&ty) {
+                    let rt = tokens_text(resolved);
+                    if !rt.is_empty() && !rt.contains('*') { ty = rt.split_whitespace().next().unwrap_or(&ty).to_string(); }
+                }
                 if is_ptr { self.ptr_vars.insert(n.clone()); } else { self.ptr_vars.remove(&n); }
                 let e = if self.at_op("=") { self.i += 1; self.expr()? }
                     else if is_ptr { Expr::Int(0) }
@@ -5448,7 +5501,7 @@ impl P {
                 meta_env_cache: alloc::collections::BTreeMap::new(), instantiating: alloc::collections::BTreeSet::new(), const_eval_depth: 0, meta_inst_depth: 0,
                 const_funcs: alloc::collections::BTreeMap::new(), const_struct_defs: alloc::collections::BTreeMap::new(), const_arena: core::cell::RefCell::new(None), cur_aliases: Vec::new(), meta_type_args: alloc::collections::BTreeMap::new(),
                 meta_func_headers: alloc::collections::BTreeMap::new(), last_error: None, local_var_types: BTreeMap::new(),
-                concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
+                concepts: alloc::collections::BTreeMap::new(), pending_requires: Vec::new(), type_only_templates: alloc::collections::BTreeSet::new(), global_aliases: alloc::collections::BTreeMap::new(), alias_templates: alloc::collections::BTreeMap::new(), tmpl_arg_paren: false, deduction_guides: Vec::new(), guide_map: alloc::collections::BTreeMap::new(), struct_field_types: alloc::collections::BTreeMap::new(), nested_aliases: alloc::collections::BTreeMap::new(), nested_types: alloc::collections::BTreeMap::new(), nested_structs: Vec::new(), inst_field_classes: alloc::collections::BTreeMap::new(), cur_struct_fields: alloc::collections::BTreeSet::new(), cur_struct_locals: alloc::collections::BTreeSet::new(), consteval_funcs: alloc::collections::BTreeSet::new(), cur_consteval: false, deduced_vars: alloc::collections::BTreeMap::new(), cur_ptr_params: alloc::collections::BTreeSet::new(), local_arr_lens: alloc::collections::BTreeMap::new(), ptr_vars: alloc::collections::BTreeSet::new(), ptr_alias: alloc::collections::BTreeMap::new(), cur_ptr_kinds: alloc::collections::BTreeMap::new(), cur_ptr_order: Vec::new(), boxed_vars: alloc::collections::BTreeSet::new(), func_ptr_kinds: alloc::collections::BTreeMap::new(), func_ptr_order: alloc::collections::BTreeMap::new() };
             sub.expr()
         };
         self.i = close + 1;
@@ -6865,6 +6918,41 @@ impl P {
         // declares the nested type/alias (`typedef T type;` / `using type = T;`), or when X is
         // a dependent template parameter with no known class definition (unknown -> true).
         if matches!(req.first(), Some(Tk::Id(w)) if w == "typename") {
+            // Collect `A::B::C` chain segments and test nested type aliases when present.
+            let mut segs: Vec<String> = Vec::new();
+            let mut i = 1usize;
+            while i < req.len() {
+                if let Tk::Id(w) = &req[i] {
+                    segs.push(w.clone());
+                    if matches!(req.get(i + 1), Some(Tk::Op("::"))) { i += 2; continue; }
+                    break;
+                }
+                i += 1;
+            }
+            if segs.len() >= 2 {
+                let b = segs[0].clone();
+                let ty = env.types.get(&b).cloned().unwrap_or(b);
+                let mut cur_ty = norm_meta_type(&ty);
+                let mut resolved = true;
+                for m in &segs[1..] {
+                    if let Some(aliases) = self.nested_aliases.get(&cur_ty) {
+                        if let Some((_, rhs)) = aliases.iter().find(|(n, _)| n == m) {
+                            cur_ty = norm_meta_type(&tokens_text(rhs));
+                            continue;
+                        }
+                    }
+                    // Nested class step (`Outer::Inner`): descend into its recorded alias map.
+                    let nested_key = alloc::format!("{}::{}", cur_ty, m);
+                    if self.nested_aliases.contains_key(&nested_key) {
+                        cur_ty = nested_key;
+                        continue;
+                    }
+                    // Unknown nested type name: fall back to checking class aliases/fields below.
+                    resolved = false;
+                    break;
+                }
+                if resolved { return true; }
+            }
             // find the identifier before `::` and the member after it
             let mut i = 1usize;
             let mut base: Option<String> = None;
