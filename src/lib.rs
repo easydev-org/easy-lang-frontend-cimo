@@ -2674,6 +2674,35 @@ fn stmt_uses_meta_node(s: &Stmt) -> bool {
         _ => false,
     }
 }
+/// Does the expression reference a value template parameter bound in `env` (so a constant-folded
+/// condition depends on the current template instantiation)?
+fn c_mentions_val_param(e: &Expr, env: &MetaEnv) -> bool {
+    match e {
+        Expr::Var(n) => env.vals.contains_key(n),
+        Expr::Bin(_, a, b) => c_mentions_val_param(a, env) || c_mentions_val_param(b, env),
+        Expr::Neg(a) | Expr::Not(a) => c_mentions_val_param(a, env),
+        Expr::Call(n, a) => n == "__sizeof" || a.iter().any(|x| c_mentions_val_param(x, env)),
+        Expr::List(a) => a.iter().any(|x| c_mentions_val_param(x, env)),
+        Expr::Index(a, b) => c_mentions_val_param(a, env) || c_mentions_val_param(b, env),
+        Expr::Method(r, _, a) => c_mentions_val_param(r, env) || a.iter().any(|x| c_mentions_val_param(x, env)),
+        Expr::Field(a, _) => c_mentions_val_param(a, env),
+        _ => false,
+    }
+}
+
+/// Does the (rewritten) statement unconditionally return (so following statements are dead)?
+fn stmt_terminates(st: Option<&Stmt>) -> bool {
+    match st {
+        Some(Stmt::Return(_)) => true,
+        Some(Stmt::Block(b)) => match (b.first(), b.last()) {
+            (Some(Stmt::Return(_)), _) => true,
+            (_, Some(Stmt::Return(_))) if b.len() == 1 => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn expr_uses_meta_node(e: &Expr) -> bool {
     match e {
         Expr::Call(n, a) => matches!(n.as_str(), "__sizeof" | "__if_constexpr" | "__if_consteval" | "__static_assert" | "__tmpl_new" | "__tmpl_type" | "__tmpl_static" | "__tmpl_call" | "__meta_class" | "__meta_static" | "__ptr_type")
@@ -6904,6 +6933,60 @@ impl P {
         false
     }
 
+    /// Evaluate a `name<targs>(cargs)` template-id call given as a token slice (used by the
+    /// top-level `static_assert` evaluator, whose mini-parser has no template syntax).
+    fn eval_template_call_tokens(&mut self, toks: &[Tk], env: &MetaEnv, depth: usize) -> Option<i64> {
+        if depth > 128 { return None; }
+        let toks: Vec<Tk> = toks.iter().cloned().filter(|t| !matches!(t, Tk::Op(";"))).collect();
+        // optional leading `constexpr`
+        let toks: Vec<Tk> = toks.into_iter().skip_while(|t| matches!(t, Tk::Id(w) if w == "constexpr")).collect();
+        let name = match toks.first() { Some(Tk::Id(w)) => w.clone(), _ => return None };
+        if !matches!(toks.get(1), Some(Tk::Op("<"))) { return None; }
+        let mut d = 0i32;
+        let mut close_angle = None;
+        for (i, tk) in toks.iter().enumerate().skip(1) {
+            match tk {
+                Tk::Op("<") => d += 1,
+                Tk::Op(">") => { d -= 1; if d == 0 { close_angle = Some(i); break; } }
+                _ => {}
+            }
+        }
+        let ca = close_angle?;
+        let inner: Vec<Tk> = toks[2..ca].to_vec();
+        let mut targs: Vec<TArg> = Vec::new();
+        for piece in Self::split_commas(&inner) {
+            let mut ep = EP { t: piece.clone(), i: 0 };
+            let e = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))?;
+            targs.push(self.eval_targ_expr(&e, env, depth + 1)?);
+        }
+        // optional call arguments `(...)`
+        let mut vals: Vec<i64> = Vec::new();
+        let rest = &toks[ca + 1..];
+        if matches!(rest.first(), Some(Tk::Op("("))) {
+            let mut d2 = 0i32;
+            let mut close_paren = None;
+            for (i, tk) in rest.iter().enumerate() {
+                match tk {
+                    Tk::Op("(") => d2 += 1,
+                    Tk::Op(")") => { d2 -= 1; if d2 == 0 { close_paren = Some(i); break; } }
+                    _ => {}
+                }
+            }
+            let cp = close_paren?;
+            if cp > 1 {
+                for piece in Self::split_commas(&rest[1..cp]) {
+                    let mut ep = EP { t: piece.clone(), i: 0 };
+                    let e = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))?;
+                    vals.push(self.eval_const_ast(&e, env, depth + 1)?);
+                }
+            }
+            // trailing tokens must be empty (or `== ...` handled by the caller's split)
+            if cp + 2 < rest.len() { return None; }
+        }
+        let (m, _) = self.instantiate_meta_func_by_targs(&name, Some(&targs), vals.len(), &[], depth + 1)?;
+        self.eval_named_func_const(&m, &vals, depth + 1)
+    }
+
     fn eval_global_const(&mut self, name: &str, depth: usize) -> Option<i64> {
         if depth > 384 { return None; }
         let toks = self.meta_consts.get(name)?.last()?.1.clone();
@@ -8259,7 +8342,13 @@ impl P {
     fn rewrite_stmts(&mut self, body: Vec<Stmt>, env: &MetaEnv, depth: usize) -> Option<Vec<Stmt>> {
         if depth > 384 { return None; }
         let mut out = Vec::new();
-        for st in body { out.push(self.rewrite_stmt(st, env, depth)?); }
+        for st in body {
+            out.push(self.rewrite_stmt(st, env, depth)?);
+            // A top-level `return` (possibly produced by folding an `if` with a constant
+            // condition) makes the remaining statements unreachable: stop rewriting so dead
+            // recursive template calls are not instantiated.
+            if stmt_terminates(out.last()) { break; }
+        }
         Some(out)
     }
 
@@ -8323,6 +8412,18 @@ impl P {
                         let cond = self.eval_const_ast(args.first()?, env, depth)?;
                         return if cond != 0 { Some(Stmt::Block(self.rewrite_stmts(t, env, depth)?)) }
                                else { Some(Stmt::Block(self.rewrite_stmts(e, env, depth)?)) };
+                    }
+                }
+                // `if (cond)` whose condition is constant under the current template arguments
+                // (e.g. `if (N <= 1) return 1;` in a recursive constexpr template): select the
+                // branch at rewrite time without instantiating the dead branch.
+                if c_mentions_val_param(&c, env) {
+                    if let Some(cond) = self.eval_const_ast(&c, env, depth + 1) {
+                        return Some(if cond != 0 {
+                            Stmt::Block(self.rewrite_stmts(t, env, depth)?)
+                        } else {
+                            Stmt::Block(self.rewrite_stmts(e, env, depth)?)
+                        });
                     }
                 }
                 Stmt::If(self.rewrite_expr(c, env, depth)?, self.rewrite_stmts(t, env, depth)?, self.rewrite_stmts(e, env, depth)?)
@@ -8794,6 +8895,15 @@ impl P {
                     }
                     _ => {}
                 }
+                // Compile-time ternary `cond ? a : b`: when the condition folds to a constant
+                // under the current template arguments, only the selected branch is rewritten
+                // (the dead branch is NOT instantiated, so recursive constexpr templates
+                // terminate: `return N <= 1 ? 1 : N * fact<N - 1>();`).
+                if n == "__ternary" && args.len() == 3 {
+                    if let Some(c) = self.eval_const_ast(&args[0], env, depth + 1) {
+                        return Some(self.rewrite_expr(args[if c != 0 { 1 } else { 2 }].clone(), env, depth + 1)?);
+                    }
+                }
                 let mut o = Vec::new();
                 for a in args { o.push(rw(self, a)?); }
                 // Deduced call to a value/constexpr function template (no explicit `<...>`):
@@ -8929,8 +9039,12 @@ impl P {
                 if let Some((i, op)) = parts.into_iter().last() {
                     let side = |slf: &mut Self, toks: &[Tk]| -> Option<i64> {
                         let mut ep = EP { t: toks.to_vec(), i: 0 };
-                        let e = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof))?;
-                        slf.eval_const_ast(&e, &env, 0)
+                        if let Some(e) = ep.expr().ok().filter(|_| matches!(ep.peek(), Tk::Eof)) {
+                            if let Some(v) = slf.eval_const_ast(&e, &env, 0) { return Some(v); }
+                        }
+                        // Template-id call `fact<5>()` / `f<3, 4>(...)` in a static_assert:
+                        // instantiate the value/constexpr template and evaluate it.
+                        slf.eval_template_call_tokens(toks, &env, 0)
                     };
                     let lhs = side(self, &p[..i])?;
                     let rhs = side(self, &p[i + 1..])?;
